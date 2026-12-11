@@ -104,6 +104,7 @@ jobs:
         env:
           EUMETSAT_CONSUMER_KEY: ${{ secrets.EUMETSAT_CONSUMER_KEY }}
           EUMETSAT_CONSUMER_SECRET: ${{ secrets.EUMETSAT_CONSUMER_SECRET }}
+          SAT_INTERO: "1"
           ISTANTE: ${{ inputs.istante }}
         working-directory: m/ia_meteo
         run: |
