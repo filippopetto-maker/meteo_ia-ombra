@@ -1,0 +1,156 @@
+# Nowcasting IA in ombra (acceso l'11/12/2026). Sorgente: ia_meteo/ombra/ia-ombra.yml.bozza in metek-core (privato).
+#
+# Perché un repo pubblico: i minuti di Actions dei repo pubblici sono gratuiti e senza tetto; metek-core è privato
+# (2000 min/mese) e la catena ne chiede 9–14 mila. Nel repo pubblico ci sono solo questo file e un README:
+# codice, pesi e uscite restano in metek-core (privato), letti e scritti con il secret METEK_TOKEN.
+# Chi guarda il repo pubblico vede: questo file, l'elenco delle corse, i log ridotti a una riga di sintesi.
+# Niente artefatti (sarebbero scaricabili da chiunque), niente trigger da pull request (i fork non possono
+# far girare nulla con i secret), permessi minimi del GITHUB_TOKEN.
+#
+# Ogni 30 min, a t+17 (t = :00 e :30 UTC): ingressi dal vivo (OPERA openradar-24h, DPC radar-api, SEVIRI,
+# ambiente IFS open data), rete A3b_x_w48 a tasselli su tutto il dominio e pySTEPS. Nessun effetto sul sito.
+# Ogni corsa carica ombra_AAAAMMGGTHHMM.npz (+ .log) nella release privata «ia-ombra-coda» di metek-core; il job
+# «raccogli» (una volta al giorno) unisce quelli del giorno in ombra_AAAAMMGG.tar nella release ia-ombra-AAAA-MM
+# e li toglie dalla coda (una release regge al massimo 1000 file: 96 al giorno × 31 non ci starebbero).
+# Trigger esterno: cron-job.org a :17 e :47 con body {"ref":"main"}; «raccogli» alle 00:30 UTC con
+# {"ref":"main","inputs":{"raccogli":"ieri"}}.
+name: ia-ombra
+
+on:
+  workflow_dispatch:
+    inputs:
+      istante:
+        description: "t da prevedere (AAAA-MM-GGTHH:MM, UTC), vuoto = l'ultimo :00/:30 utile"
+        required: false
+      raccogli:
+        description: "Giorno da raccogliere (AAAA-MM-GG o ieri), vuoto = no"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ia-ombra-${{ inputs.raccogli == '' && 'prevedi' || 'raccogli' }}
+  cancel-in-progress: false
+
+env:
+  PRIVATO: filippopetto-maker/metek-core
+  RAMO: ia-meteo
+
+jobs:
+  prevedi:
+    if: ${{ inputs.raccogli == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Codice (metek-core, privato)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATO }}
+          ref: ${{ env.RAMO }}
+          token: ${{ secrets.METEK_TOKEN }}
+          path: m
+          persist-credentials: false
+          sparse-checkout: |
+            ia_meteo/addestra.py
+            ia_meteo/build_dataset.py
+            ia_meteo/riferimenti.py
+            ia_meteo/common.py
+            ia_meteo/zone.py
+            ia_meteo/indici.py
+            ia_meteo/archivio.py
+            ia_meteo/fonti/
+            ia_meteo/ombra/
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ia-ombra-pip-v1
+
+      - name: Dipendenze
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "numpy<2.3" pandas pyarrow scipy xarray h5py pyproj pyresample dask rasterio requests \
+                         eumdac satpy pysteps eccodes
+
+      # pesi della rete, normalizzazione dell'ambiente e lat/lon della griglia SRI: dalla release privata,
+      # a ogni corsa (70 MB; non in cache, perché le cache dei repo pubblici non sono un posto per i pesi)
+      - name: Modello
+        env:
+          GH_TOKEN: ${{ secrets.METEK_TOKEN }}
+        run: |
+          mkdir -p modello m/ia_meteo/ombra/cache
+          for t in 1 2 3; do gh release download modelli-ia-nowcasting -R "$PRIVATO" --dir modello --clobber && break; sleep 20; done
+          mv modello/griglia_sri_latlon.npz m/ia_meteo/ombra/cache/
+          test -f modello/A3b_x_w48.pt
+
+      # slot SEVIRI già scaricati dalle corse precedenti (ognuna ne aggiunge 2 e ne usa 5)
+      - name: Cache satellite
+        uses: actions/cache@v4
+        with:
+          path: m/ia_meteo/ombra/cache_sat
+          key: ia-ombra-sat-${{ github.run_id }}
+          restore-keys: ia-ombra-sat-
+
+      - name: Catena
+        env:
+          EUMETSAT_CONSUMER_KEY: ${{ secrets.EUMETSAT_CONSUMER_KEY }}
+          EUMETSAT_CONSUMER_SECRET: ${{ secrets.EUMETSAT_CONSUMER_SECRET }}
+          ISTANTE: ${{ inputs.istante }}
+        working-directory: m/ia_meteo
+        run: |
+          mkdir -p ../../uscita
+          # tutto l'output va nel file (che finisce nella release privata); nel log pubblico solo l'esito
+          if python -W ignore ombra/catena.py --modello ../../modello --uscita ../../uscita --lavoro ombra/lavoro \
+                 ${ISTANTE:+--istante "$ISTANTE"} > ../../uscita/catena.log 2>&1; then
+            echo "catena: ok ($(cd ../../uscita && ls ombra_*.npz))"
+          else
+            echo "::error::catena fallita (dettagli nella release privata)"; touch ../../uscita/FALLITA
+          fi
+          find ombra/cache_sat -name '*.npy' -mmin +120 -delete     # tiene solo le ultime 2 ore
+
+      - name: Uscite → release privata (coda)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.METEK_TOKEN }}
+        run: |
+          cd uscita
+          n=$(ls ombra_*.npz 2>/dev/null | head -1); n=${n%.npz}; n=${n:-ombra_fallita_$(date -u +%Y%m%dT%H%M)}
+          mv catena.log "$n.log" 2>/dev/null || true
+          gh release view ia-ombra-coda -R "$PRIVATO" > /dev/null 2>&1 || \
+            gh release create ia-ombra-coda -R "$PRIVATO" --title "Nowcasting IA in ombra: coda del giorno" \
+              --notes "Uscite delle singole corse, raccolte ogni notte in ia-ombra-AAAA-MM." --latest=false > /dev/null
+          gh release upload ia-ombra-coda -R "$PRIVATO" ombra_* --clobber > /dev/null
+          test ! -f FALLITA
+
+  raccogli:
+    if: ${{ inputs.raccogli != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Coda del giorno → release del mese
+        env:
+          GH_TOKEN: ${{ secrets.METEK_TOKEN }}
+          GIORNO: ${{ inputs.raccogli }}
+        run: |
+          [ "$GIORNO" = "ieri" ] && GIORNO=$(date -u -d '-1 day' +%Y-%m-%d)    # cron-job.org manda sempre «ieri»
+          d=$(echo "$GIORNO" | tr -d -); m=${GIORNO:0:7}
+          mkdir -p giorno
+          gh release download ia-ombra-coda -R "$PRIVATO" --dir giorno --pattern "ombra_${d}T*" > /dev/null 2>&1 || true
+          gh release download ia-ombra-coda -R "$PRIVATO" --dir giorno --pattern "ombra_fallita_${d}T*" > /dev/null 2>&1 || true
+          n=$(ls giorno | wc -l); echo "file del $GIORNO: $n"
+          [ "$n" -gt 0 ] || exit 0
+          tar -cf "ombra_$d.tar" -C giorno .
+          gh release view "ia-ombra-$m" -R "$PRIVATO" > /dev/null 2>&1 || \
+            gh release create "ia-ombra-$m" -R "$PRIVATO" --title "Nowcasting IA in ombra $m" \
+              --notes "Probabilità +30…+180 min di A3b_x_w48 e pySTEPS (ia_meteo/ombra). Fonti: EUMETNET OPERA (CC BY 4.0), DPC (CC BY-SA), EUMETSAT, ECMWF open data (CC BY 4.0)." --latest=false > /dev/null
+          gh release upload "ia-ombra-$m" -R "$PRIVATO" "ombra_$d.tar" --clobber > /dev/null
+          # solo dopo il caricamento riuscito: via dalla coda
+          for f in giorno/*; do gh release delete-asset ia-ombra-coda "$(basename "$f")" -R "$PRIVATO" -y > /dev/null; done
+          echo "raccolti $n file in ia-ombra-$m/ombra_$d.tar"
