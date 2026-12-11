@@ -79,7 +79,7 @@ jobs:
           pip install -q torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -q numpy==2.5.3 pandas==3.0.6 pyarrow scipy==1.18.1 xarray==2026.9.0 h5py==3.16.0 pyproj==3.8.0 \
                          pyresample==1.35.0 dask==2026.8.0 rasterio==1.5.2 requests eumdac==3.1.1 satpy==0.60.0 \
-                         pysteps==1.21.5 opencv-python-headless==5.0.0 matplotlib==3.11.2 eccodes==2.50.1
+                         pysteps==1.21.5 opencv-python-headless matplotlib==3.11.2 eccodes==2.50.1
 
       # pesi della rete, normalizzazione dell'ambiente e lat/lon della griglia SRI: dalla release privata,
       # a ogni corsa (70 MB; non in cache, perché le cache dei repo pubblici non sono un posto per i pesi)
